@@ -24,7 +24,7 @@ Parameters:
 	                     default: all schemas)
 	    --partitions MODE  hide (default): partitioned table without its partitions
 	                       show: partitions are exported as tables too
-	-o, --output FILE    Output file (default: DBNAME.dbml)
+	-o, --output FILE    Output file (default: name of the connected database + .dbml)
 	-q, --quiet          Suppress success message
 	    --dry-run        Preview output without writing file
 	-v, --version        Show script version
@@ -42,9 +42,7 @@ EOF
 }
 
 # Default connection and config values
-DBNAME=""
 OUTPUT=""
-CONNSTR=""
 QUIET=0
 DRY_RUN=0
 SCHEMAS=""
@@ -69,7 +67,7 @@ while [[ $# -gt 0 ]]; do
 		-h|--host)       PSQL_ARGS+=(-h "${2}"); shift 2 ;;
 		-p|--port)       PSQL_ARGS+=(-p "${2}"); shift 2 ;;
 		-U|--user)       PSQL_ARGS+=(-U "${2}"); shift 2 ;;
-		-d|--dbname)     PSQL_ARGS+=(-d "${2}"); DBNAME="${2}"; shift 2 ;;
+		-d|--dbname)     PSQL_ARGS+=(-d "${2}"); shift 2 ;;
 		-o|--output)     OUTPUT="${2}"; shift 2 ;;
 		-n|--schema)     SCHEMAS="${SCHEMAS:+$SCHEMAS,}${2//[[:space:]]/}"; shift 2 ;;
 		--partitions)
@@ -83,9 +81,9 @@ while [[ $# -gt 0 ]]; do
 		-v|--version)    echo "$VERSION"; exit 0 ;;
 		--help)          usage; exit 0 ;;
 		postgresql://*|postgres://*)
-		                 PSQL_ARGS+=("${1}"); CONNSTR="${1}";  shift ;;
+		                 PSQL_ARGS+=(-d "${1}"); shift ;;
 		-*)              echo "Error: unknown option '$1'. See 'pg_dbml --help'." >&2; exit 2 ;;
-		*)               PSQL_ARGS+=(-d "${1}"); DBNAME="${1}"; shift ;;
+		*)               PSQL_ARGS+=(-d "${1}"); shift ;;
 	esac
 done
 
@@ -94,25 +92,14 @@ if ! command -v psql &> /dev/null; then
 	exit 1
 fi
 
-# psql's own fallback chain for the database name, used to name the output file
-DEFAULT_DBNAME="${PGDATABASE:-${PGUSER:-${USER:-$(id -un)}}}"
-
-if [[ -n "${CONNSTR:-}" ]]; then
-
-	#  CONNSTR="postgresql://user:pass@host:5432/mydb?sslmode=require"
-	DBNAME="$(printf '%s\n' "$CONNSTR" | sed -E 's|^postgres(ql)?://([^/@]+(:[^/@]*)?@)?([^/:?]+)?(:[0-9]+)?/?([^?]*)?.*$|\6|')"
-fi
-
-if [[ -z "$OUTPUT" ]]; then
-	OUTPUT="${DBNAME:-$DEFAULT_DBNAME}.dbml"
-fi
-
 # ─────────────────────────────────────────────────────────────
 # Resolve and read the SQL query file
 # ─────────────────────────────────────────────────────────────
 # Path resolution priority:
 # 1. PG_DBML_SQL_PATH (Set by Homebrew wrapper during installation)
-# 2. Next to this script (symlinks resolved), then the current directory
+# 2. Next to this script (symlinks resolved)
+# Never the current directory: psql runs shell commands found in the file (\!), so
+# a file planted there would be executed.
 
 if [[ -n "${PG_DBML_SQL_PATH:-}" ]]; then
 	SQL_FILE="${PG_DBML_SQL_PATH}"
@@ -129,43 +116,61 @@ else
 	done
 	SCRIPT_DIR="$(dirname "$SCRIPT")"
 
-	if [[ -f "$SCRIPT_DIR/pg_dbml.sql" ]]; then
-		SQL_FILE="$SCRIPT_DIR/pg_dbml.sql"
-	elif [[ -f "pg_dbml.sql" ]]; then
-		SQL_FILE="pg_dbml.sql"
-	elif [[ -f "sql/pg_dbml.sql" ]]; then
-		SQL_FILE="sql/pg_dbml.sql"
-	else
+	SQL_FILE="$SCRIPT_DIR/pg_dbml.sql"
+	if [[ ! -f "$SQL_FILE" ]]; then
 		echo "Error: pg_dbml.sql file not found!" >&2
-		echo "Please place it in the same directory, 'sql/' subdirectory, or use the Homebrew installation." >&2
+		echo "Please place it in the same directory as pg_dbml, or use the Homebrew installation." >&2
 		exit 1
 	fi
 fi
 
 # The SQL file reads its settings from psql variables, which psql expands only in
 # a script file (-f), not in -c. Unset variables fall back to the file's defaults.
+PSQL_ARGS+=(--quiet)
+if [[ $DRY_RUN == 0 && -z "$OUTPUT" ]]; then
+	# The default file name is the database psql really connected to, printed as the
+	# first line. Taking it from the arguments would mean parsing URIs and conninfo
+	# strings, and could put a password into the file name.
+	PSQL_ARGS+=(-c 'SELECT pg_catalog.current_database()')
+fi
 PSQL_ARGS+=(-v "pg_dbml_partitions=${PARTITIONS}" -f "$SQL_FILE")
 if [[ -n "$SCHEMAS" ]]; then
 	PSQL_ARGS+=(-v "pg_dbml_schemas=${SCHEMAS}")
 fi
 
+# Collect the whole output first, so a failed export neither leaves an empty file
+# behind nor destroys an existing one.
+DBML="$(psql "${PSQL_ARGS[@]}")"
+
+if [[ $DRY_RUN == 0 && -z "$OUTPUT" ]]; then
+	DBNAME="${DBML%%$'\n'*}"
+	DBML="${DBML#"$DBNAME"}"
+	DBML="${DBML#$'\n'}"
+	OUTPUT="${DBNAME//\//_}.dbml"
+fi
+
+if [[ -z "$DBML" ]]; then
+	echo "Error: nothing to export, no tables found${SCHEMAS:+ in schema: $SCHEMAS}." >&2
+	exit 1
+fi
+
 if [[ $DRY_RUN == 1 ]]; then
 
-	psql "${PSQL_ARGS[@]}"
+	printf '%s\n' "$DBML"
 
-elif [[ -e "$OUTPUT" && ! -f "$OUTPUT" ]]; then
+elif [[ -L "$OUTPUT" || ( -e "$OUTPUT" && ! -f "$OUTPUT" ) ]]; then
 
-	# A device or pipe (/dev/stdout, /dev/null) cannot be replaced by a rename
-	psql "${PSQL_ARGS[@]}" --quiet > "$OUTPUT"
+	# A device or pipe (/dev/stdout, /dev/null) cannot be replaced by a rename, and
+	# a symlink would be replaced instead of the file it points to
+	printf '%s\n' "$DBML" > "$OUTPUT"
 
 else
-	# Write to a temporary file first, so a failed export neither leaves an empty
-	# file behind nor destroys an existing one.
+	# Write to a temporary file first, so a full disk does not destroy an existing file
 	TMP_OUTPUT="${OUTPUT}.tmp.$$"
-	trap 'rm -f "$TMP_OUTPUT"' EXIT
+	trap 'rm -f -- "$TMP_OUTPUT"' EXIT
 
-	psql "${PSQL_ARGS[@]}" --quiet > "$TMP_OUTPUT"
-	mv -f "$TMP_OUTPUT" "$OUTPUT"
+	printf '%s\n' "$DBML" > "$TMP_OUTPUT"
+	mv -f -- "$TMP_OUTPUT" "$OUTPUT"
 
 	if [[ "${QUIET}" == 0 ]]; then
 		echo "✅ DBML generated → $OUTPUT"

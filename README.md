@@ -19,7 +19,8 @@ Database schemas are often complex to parse. Directly querying a live production
 *   **CLI Driven:** Simple, single-command interface for schema export (`pg_dbml`).
 *   **Pure SQL Foundation:** Zero dependencies on Node.js or third-party parsers. The core logic is a highly optimized SQL query (`pg_dbml.sql`).
 *   **Complete Schema Extraction:** Captures schemas, table definitions, column names, data types, and nullability constraints.
-*   **Constraint Mapping:** Automatically detects and maps Primary Keys (PK), Unique constraints, and Foreign Key relationships.
+*   **Constraint Mapping:** Automatically detects and maps Primary Keys (PK), Unique constraints, and Foreign Key relationships, including their `ON DELETE` / `ON UPDATE` actions.
+*   **Enum Types:** Exports enum types as DBML `Enum` blocks.
 *   **Metadata Richness:** Includes table and column comments retrieved directly from PostgreSQL metadata (crucial for AI context).
 
 ## 🚀 Installation
@@ -103,7 +104,7 @@ pg_dbml
 | `--host` | `-h` | PostgreSQL host address. | No | `PGHOST`, else local socket |
 | `--port` | `-p` | PostgreSQL port. | No | `PGPORT`, else `5432` |
 | `--user` | `-U` | Database user name. | No | `PGUSER`, else OS user name |
-| `--output` | `-o` | Path where the `.dbml` file will be saved. | No | `[DBNAME].dbml` |
+| `--output` | `-o` | Path where the `.dbml` file will be saved. | No | `<connected database>.dbml` |
 | `--schema` | `-n` | Export only this schema. Repeatable or comma-separated. Foreign keys leading outside the selected schemas are omitted. | No | all schemas |
 | `--partitions` | | `hide`: a partitioned table is exported once, without its partitions. `show`: partitions are exported as tables too. | No | `hide` |
 | `--quiet` | `-q` | Suppress success message. | No | |
@@ -132,7 +133,7 @@ pg_dbml postgresql://postgres:password@localhost:5432/mydb --dry-run
 The architecture consists of two files to maximize developer experience and maintainability:
 
 1.  **`pg_dbml` (Bash orchestrator):** Parses command-line arguments, safely handles database connections via `psql`, and writes the final stream to the DBML file.
-2.  **`pg_dbml.sql` (Core Engine):** A complex, pure SQL query that queries PostgreSQL's internal `pg_catalog` and `information_schema` tables. By keeping this in a separate file, contributors benefit from full syntax highlighting and standard SQL debugging.
+2.  **`pg_dbml.sql` (Core Engine):** A complex, pure SQL query that queries PostgreSQL's internal `pg_catalog` tables. By keeping this in a separate file, contributors benefit from full syntax highlighting and standard SQL debugging.
 
 ## 🛠 Development
 

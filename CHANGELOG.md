@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- `pg_dbml.sql` resolves functions and operators in `pg_catalog` only. A user allowed to create objects in a schema on the `search_path` (`public`, by default up to PostgreSQL 14) could plant an overload such as `quote_ident(name)` and have it run with the rights of whoever ran the export
+- `pg_dbml.sql` is no longer looked up in the current directory, or its `sql/` subdirectory. psql runs shell commands found in the file, so a planted one would have been executed
+- A connection string passed to `-d` was used as the default output file name, including the password
+
+### Added
+- Enum types are exported as DBML `Enum` blocks
+- Foreign keys carry their `ON DELETE` and `ON UPDATE` actions
+- CI runs against PostgreSQL 12, 16 and 19
+
+### Changed
+- Types and sequences outside `pg_catalog` are written with their schema (`public.mood`), a consequence of the `search_path` fix
+- The default output file is named after the database psql actually connected to, so it is right for any connection string, service or environment variable. A `/` in the name becomes `_`
+- An export with no tables (an empty database, a mistyped `--schema`) is an error with exit code `1` instead of a success with an empty file
+
+### Fixed
+- Text in a default value that looked like a cast was removed: `'a::b c'` came out as `'a'`
+- Backslashes, apostrophes and newlines in string defaults are escaped the DBML way
+- Double quotes in table, column, index and constraint names are escaped as `\"`; the SQL-style doubling is a parse error
+- A backtick in an expression default or an index expression made the file unparseable
+- A table without columns was silently left out; DBML cannot express it, so it is now mentioned in a comment
+- `-o` pointing at a symlink replaced the symlink instead of writing to its target
+- The test of note escaping rejected a correct note ending with an apostrophe
+
 ## [1.2.0] - 2026-11-19
 
 ### Added

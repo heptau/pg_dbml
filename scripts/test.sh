@@ -92,6 +92,9 @@ STUB_DIR=$(mktemp -d)
 cat > "$STUB_DIR/psql" << 'STUB'
 #!/usr/bin/env bash
 printf '%s\n' "$@" > "$PSQL_ARGV_LOG"
+# Like psql: the database name comes first when it is asked for, then the export
+case "$*" in *current_database*) echo "${STUB_DBNAME-positional_db}" ;; esac
+[[ -n "${STUB_EMPTY:-}" ]] || echo 'Table a.b {'
 STUB
 chmod +x "$STUB_DIR/psql"
 
@@ -103,16 +106,73 @@ else
 	test_fail "  Positional DBNAME passed to psql as separate -d argument"
 fi
 
-# Positional DBNAME also determines the default output file name
+# The connected database determines the default output file name
 (
 	cd "$STUB_DIR" || exit 1
 	PSQL_ARGV_LOG="$STUB_DIR/argv" PATH="$STUB_DIR:$PATH" PG_DBML_SQL_PATH="$REPO_ROOT/pg_dbml.sql" \
 		"$REPO_ROOT/pg_dbml" positional_db -q > /dev/null 2>&1
 )
 if [[ -f "$STUB_DIR/positional_db.dbml" ]]; then
-	test_ok "  Positional DBNAME sets default output file name"
+	test_ok "  Connected database sets default output file name"
 else
-	test_fail "  Positional DBNAME sets default output file name"
+	test_fail "  Connected database sets default output file name"
+fi
+
+# ...so a password in the connection string never gets into the file name, and a
+# slash in the database name does not lead to another directory
+stub_run() { # working directory, arguments...
+	mkdir -p "$STUB_DIR/$1"
+	(
+		cd "$STUB_DIR/$1" || exit 1
+		shift
+		PSQL_ARGV_LOG="$STUB_DIR/argv" PATH="$STUB_DIR:$PATH" "$REPO_ROOT/pg_dbml" "$@" 2>&1
+	)
+}
+stub_run conninfo -d 'host=h dbname=positional_db password=TESTPW' -q > /dev/null
+stub_run conninfo -d 'postgresql://u:TESTPW@[::1]:5432/positional_db' -q > /dev/null
+if [[ "$(ls "$STUB_DIR/conninfo")" == "positional_db.dbml" ]]; then
+	test_ok "  Connection string does not leak into the file name"
+else
+	test_fail "  Connection string does not leak into the file name"
+fi
+
+STUB_DBNAME='../evil' stub_run slash -q > /dev/null
+if [[ -f "$STUB_DIR/slash/.._evil.dbml" && ! -e "$STUB_DIR/evil.dbml" ]]; then
+	test_ok "  Slash in the database name stays in the directory"
+else
+	test_fail "  Slash in the database name stays in the directory"
+fi
+
+# An export without tables is an error and keeps the existing file
+echo old > "$STUB_DIR/keep.dbml"
+STUB_EMPTY=1 stub_run empty -o "$STUB_DIR/keep.dbml" > /dev/null
+if [[ $? -eq 1 && "$(cat "$STUB_DIR/keep.dbml")" == "old" ]]; then
+	test_ok "  Empty export exits 1 and keeps the existing file"
+else
+	test_fail "  Empty export exits 1 and keeps the existing file"
+fi
+
+# Output through a symlink is written to its target
+ln -s keep.dbml "$STUB_DIR/keep_link.dbml"
+stub_run symlink -o "$STUB_DIR/keep_link.dbml" -q > /dev/null
+if [[ -L "$STUB_DIR/keep_link.dbml" && "$(cat "$STUB_DIR/keep.dbml")" == "Table a.b {" ]]; then
+	test_ok "  Output through a symlink keeps the symlink"
+else
+	test_fail "  Output through a symlink keeps the symlink"
+fi
+
+# pg_dbml.sql in the current directory is never used, psql would run its \! commands
+mkdir -p "$STUB_DIR/lone" "$STUB_DIR/planted"
+cp pg_dbml "$STUB_DIR/lone/"
+cp pg_dbml.sql "$STUB_DIR/planted/"
+(
+	cd "$STUB_DIR/planted" || exit 1
+	PSQL_ARGV_LOG="$STUB_DIR/argv" PATH="$STUB_DIR:$PATH" ../lone/pg_dbml --dry-run > /dev/null 2>&1
+)
+if [[ $? -eq 1 ]]; then
+	test_ok "  SQL file in the current directory is ignored"
+else
+	test_fail "  SQL file in the current directory is ignored"
 fi
 
 # Run through a symlink from another directory, the SQL file is still found next
@@ -181,8 +241,7 @@ else
 	fi
 
 	# Dry-run does not create an output file
-	TMP_DRYRUN=$(mktemp /tmp/pg_dbml_dry_XXXXXX.dbml)
-	rm -f "$TMP_DRYRUN"
+	TMP_DRYRUN=$(mktemp -u "${TMPDIR:-/tmp}/pg_dbml_dry_XXXXXX")
 	./pg_dbml "$TEST_DB_URL" --dry-run -o "$TMP_DRYRUN" > /dev/null 2>&1
 	if [[ ! -f "$TMP_DRYRUN" ]]; then
 		test_ok "  Dry-run does not create output file"
@@ -192,8 +251,7 @@ else
 	fi
 
 	# Output file is created with -o
-	TMP_OUT=$(mktemp /tmp/pg_dbml_out_XXXXXX.dbml)
-	rm -f "$TMP_OUT"
+	TMP_OUT=$(mktemp -u "${TMPDIR:-/tmp}/pg_dbml_out_XXXXXX")
 	./pg_dbml "$TEST_DB_URL" -o "$TMP_OUT" -q > /dev/null 2>&1
 	if [[ -f "$TMP_OUT" ]]; then
 		test_ok "  Output file is created"
@@ -245,7 +303,7 @@ else
 
 	# Notes escape apostrophes DBML-style (\') — the SQL-style doubled '' is a parse
 	# error. Multi-line notes open with ''' and are matched out first.
-	doubled=$(grep -vE "note: '''" "$TMP_OUT" | grep -nE "note: '([^']|\\\\')*''" | head -1)
+	doubled=$(grep -vE "note: '''" "$TMP_OUT" | grep -nE "note: '([^'\\\\]|\\\\.)*''" | head -1)
 	if [[ -z "$doubled" ]]; then
 		test_ok "  Notes escape apostrophes with a backslash"
 	else
@@ -339,6 +397,70 @@ SQL
 
 	./pg_dbml "$SCRATCH_TARGET" --partitions bogus > /dev/null 2>&1
 	check "Invalid --partitions value exits 2" 2 "$?"
+
+	./pg_dbml "$SCRATCH_TARGET" -n no_such_schema --dry-run > /dev/null 2>&1
+	check "Unknown schema exits 1" 1 "$?"
+
+	# Names, defaults and expressions that need care, and functions planted in public
+	# that match the engine's calls better than the ones in pg_catalog
+	psql -q --no-psqlrc "$SCRATCH_TARGET" > /dev/null <<'SQL'
+CREATE SCHEMA c;
+CREATE TYPE c.mood AS ENUM ('happy', 'so "so"');
+CREATE TABLE c."we""ird" (
+	id int PRIMARY KEY,
+	"a""b" text,
+	d_cast text DEFAULT 'a::b c',
+	d_apos text DEFAULT 'it''s',
+	d_back text DEFAULT 'a\b\',
+	d_line text DEFAULT E'x\ny',
+	d_func text DEFAULT '"foo"(',
+	d_expr text DEFAULT lower('A::b'::text),
+	d_tick text DEFAULT lower('`'),
+	m c.mood DEFAULT 'happy'
+);
+COMMENT ON COLUMN c."we""ird".id IS 'ends with quote''';
+CREATE INDEX "ix""q" ON c."we""ird" ("a""b");
+CREATE INDEX tick ON c."we""ird" ((d_cast || '`'));
+CREATE TABLE c.nocols ();
+CREATE TABLE c.child (id int REFERENCES c."we""ird" ON DELETE CASCADE ON UPDATE SET NULL);
+CREATE FUNCTION public.quote_ident(name) RETURNS text LANGUAGE sql AS $$ SELECT 'HIJACKED'::text $$;
+CREATE FUNCTION public.array_length(smallint[], int) RETURNS int LANGUAGE sql AS $$ SELECT 1/0 $$;
+SQL
+	TRICKY=$(./pg_dbml "$SCRATCH_TARGET" -n c --dry-run 2>&1)
+	has() { # description expected-line
+		if grep -qxF -- "$2" <<< "$TRICKY"; then test_ok "  $1"; else test_fail "  $1 (missing: $2)"; fi
+	}
+
+	if grep -qE 'HIJACKED|division by zero' <<< "$TRICKY"; then
+		test_fail "  Functions planted in public are not called"
+	else
+		test_ok "  Functions planted in public are not called"
+	fi
+	has "Quote in a table name"               'Table c."we\"ird" {'
+	has "Quote in a column name"              '  "a\"b" text'
+	has "Quote in an index name"              '    "a\"b" [type: btree, name: "ix\"q"]'
+	has "Cast-like text in a default is kept" "  d_cast text [default: 'a::b c']"
+	has "Apostrophe in a default"             "  d_apos text [default: 'it\\'s']"
+	has "Backslash in a default"              "  d_back text [default: 'a\\\\b\\\\']"
+	has "Newline in a default"                "  d_line text [default: '''x"
+	has "Function-like text in a default"     "  d_func text [default: '\"foo\"(']"
+	has "Literal inside an expression"        "  d_expr text [default: \`lower('A::b')\`]"
+	has "Backtick in an expression default"   "  d_tick text [default: 'lower(\\'\`\\')']"
+	has "Enum default"                        "  m c.mood [default: 'happy']"
+	has "Enum is exported"                    'Enum c.mood {'
+	has "Quote in an enum value"              '  "so \"so\""'
+	has "Table without columns is mentioned"  '// Table c.nocols has no columns'
+	has "Foreign key actions"                 'Ref child_id_fkey: c.child.id > c."we\"ird".id [delete: cascade, update: set null]'
+	check "Backtick in an index expression is moved to the note" 1 \
+		"$(grep -cF "name: \"tick\", note: 'expression: " <<< "$TRICKY")"
+
+	if command -v dbml2sql > /dev/null 2>&1; then
+		TRICKY_FILE=$(mktemp "${TMPDIR:-/tmp}/pg_dbml_tricky_XXXXXX")
+		printf '%s\n' "$TRICKY" > "$TRICKY_FILE"
+		check "Tricky names and defaults parse with dbml2sql" 0 \
+			"$(cd "${TMPDIR:-/tmp}" && dbml2sql "$TRICKY_FILE" --postgres 2>&1 | grep -c 'ERROR')"
+		rm -f "$TRICKY_FILE"
+	fi
 else
 	test_skip "Partition tests (cannot create a scratch database)"
 fi
