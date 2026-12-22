@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-22
+
 ### Security
 - `pg_dbml.sql` resolves functions and operators in `pg_catalog` only. A user allowed to create objects in a schema on the `search_path` (`public`, by default up to PostgreSQL 14) could plant an overload such as `quote_ident(name)` and have it run with the rights of whoever ran the export
 - `pg_dbml.sql` is no longer looked up in the current directory, or its `sql/` subdirectory. psql runs shell commands found in the file, so a planted one would have been executed
@@ -151,6 +153,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - DBML output covering tables, columns, data types, constraints, indexes, foreign keys, and comments
 - Homebrew distribution via tap
 
+[1.2.1]: https://github.com/heptau/pg_dbml/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/heptau/pg_dbml/compare/v1.1.3...v1.2.0
 [1.1.3]: https://github.com/heptau/pg_dbml/compare/v1.1.2...v1.1.3
 [1.1.2]: https://github.com/heptau/pg_dbml/compare/v1.1.1...v1.1.2
